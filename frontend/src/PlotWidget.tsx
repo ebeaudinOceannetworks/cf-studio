@@ -590,16 +590,24 @@ export default function PlotWidget({
 
     if (plotData.plot_type === 'overview') {
       const color = plotData.color || variableColor(plotData.variable || activeVar);
-      return (plotData.traces || []).map((t: any) => ({
-        x: t.x,
-        y: t.y,
-        mode: 'lines',
-        name: t.latest ? `Newest (${t.date})` : t.date,
-        showlegend: !!t.latest,
-        hoverinfo: 'name',
-        line: { color, width: t.latest ? lineW : 1 },
-        opacity: t.latest ? 1 : 0.35,
-      }));
+      return (plotData.traces || []).map((t: any) => {
+        const castId = String(t.cast || '');
+        const date = t.date && t.date !== 'Unknown' ? String(t.date) : '';
+        const points = (t.x || []).length;
+        return {
+          x: t.x,
+          y: t.y,
+          mode: 'lines',
+          name: t.latest ? `Newest (${t.date})` : t.date,
+          showlegend: !!t.latest,
+          customdata: Array.from({ length: points }, () => [castId, date]),
+          hovertemplate: date
+            ? '%{customdata[0]}<br>%{customdata[1]}<extra></extra>'
+            : '%{customdata[0]}<extra></extra>',
+          line: { color, width: t.latest ? lineW : 1 },
+          opacity: t.latest ? 1 : 0.35,
+        };
+      });
     }
 
     if (plotData.plot_type === 'profile') {

@@ -112,6 +112,20 @@ export default function App() {
     setSelectedStations([id]);
   };
 
+  const handleAreaSelect = (ids: string[], additive: boolean) => {
+    setSelectedStations((prev) => {
+      if (!additive) return ids;
+      const have = new Set(prev);
+      const next = [...prev];
+      for (const id of ids) {
+        if (have.has(id)) continue;
+        have.add(id);
+        next.push(id);
+      }
+      return next;
+    });
+  };
+
   const removeStation = (id: string) => {
     setSelectedStations((prev) => prev.filter((st) => st !== id));
   };
@@ -306,6 +320,7 @@ export default function App() {
             focus={mapFocus}
             active={mode === 'explore'}
             onStationSelect={handleStationClick}
+            onAreaSelect={handleAreaSelect}
           />
         </div>
 

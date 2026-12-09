@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import { MapContainer, TileLayer, CircleMarker, Tooltip, Polyline, Rectangle, useMap, useMapEvents } from 'react-leaflet';
+import { MapContainer, TileLayer, CircleMarker, Tooltip, Polygon, Polyline, Rectangle, useMap, useMapEvents } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import { STATION_COLOR, UNASSIGNED_COLOR, isUnassignedStation } from './colors';
 
@@ -36,6 +36,50 @@ function groupStations(stations: any[]) {
     else groups.set(key, { key, lat: st.lat, lon: st.lon, members: [st] });
   }
   return [...groups.values()];
+}
+
+function spiderDestinations(map: L.Map, lat: number, lon: number, n: number): [number, number][] {
+  const origin = map.latLngToLayerPoint([lat, lon]);
+  const radius = Math.max(32, 20 + n * 5);
+  const next: [number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    const angle = (2 * Math.PI * i) / n - Math.PI / 2;
+    const ll = map.layerPointToLatLng(L.point(
+      origin.x + radius * Math.cos(angle),
+      origin.y + radius * Math.sin(angle),
+    ));
+    next.push([ll.lat, ll.lng]);
+  }
+  return next;
+}
+
+function ringContains(lat: number, lon: number, ring: [number, number][]) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const latI = ring[i][0];
+    const lonI = ring[i][1];
+    const latJ = ring[j][0];
+    const lonJ = ring[j][1];
+    if ((latI > lat) === (latJ > lat)) continue;
+    const x = lonI + ((lat - latI) / (latJ - latI)) * (lonJ - lonI);
+    if (lon < x) inside = !inside;
+  }
+  return inside;
+}
+
+type SelectTool = 'box' | 'polygon' | null;
+
+function hitPoints(map: L.Map, stations: any[], openStack: string | null) {
+  const pts: { id: string; lat: number; lon: number }[] = [];
+  for (const group of groupStations(stations)) {
+    const spread = group.members.length > 1 && openStack === group.key;
+    const arms = spread ? spiderDestinations(map, group.lat, group.lon, group.members.length) : null;
+    group.members.forEach((st, i) => {
+      const dest = arms?.[i] || [st.lat, st.lon];
+      pts.push({ id: st.id, lat: dest[0], lon: dest[1] });
+    });
+  }
+  return pts;
 }
 
 function SamplingMiniGrid({ dates, color }: { dates: string[]; color: string }) {
@@ -173,6 +217,7 @@ interface MapProps {
   focus?: { lats: number[]; lons: number[]; token: string } | null;
   active?: boolean;
   onStationSelect: (id: string, shiftKey: boolean) => void;
+  onAreaSelect: (ids: string[], additive: boolean) => void;
 }
 
 function MapFocus({ focus }: { focus?: { lats: number[]; lons: number[]; token: string } | null }) {
@@ -207,11 +252,277 @@ function MapResize({ active }: { active: boolean }) {
   return null;
 }
 
-function MapClickClose({ onClose }: { onClose: () => void }) {
+function MapClickClose({ onClose, suspended }: { onClose: () => void; suspended: boolean }) {
   useMapEvents({
-    click: () => onClose(),
+    click: () => {
+      if (!suspended) onClose();
+    },
   });
   return null;
+}
+
+const SELECT_STYLE = {
+  color: SELECTED_COLOR,
+  weight: 2,
+  fillColor: SELECTED_COLOR,
+  fillOpacity: 0.15,
+  interactive: false,
+};
+
+function AreaSelect({
+  tool,
+  stations,
+  openStack,
+  onSelect,
+  onExit,
+}: {
+  tool: SelectTool;
+  stations: any[];
+  openStack: string | null;
+  onSelect: (ids: string[], additive: boolean) => void;
+  onExit: () => void;
+}) {
+  const map = useMap();
+  const toolRef = useRef(tool);
+  const stationsRef = useRef(stations);
+  const openStackRef = useRef(openStack);
+  const onSelectRef = useRef(onSelect);
+  const onExitRef = useRef(onExit);
+  toolRef.current = tool;
+  stationsRef.current = stations;
+  openStackRef.current = openStack;
+  onSelectRef.current = onSelect;
+  onExitRef.current = onExit;
+
+  const [box, setBox] = useState<L.LatLngBounds | null>(null);
+  const [verts, setVerts] = useState<[number, number][]>([]);
+  const [cursor, setCursor] = useState<[number, number] | null>(null);
+  const vertsRef = useRef<[number, number][]>([]);
+  const dragRef = useRef<{ start: L.LatLng; additive: boolean } | null>(null);
+  const spacePan = useRef(false);
+  const finishedRef = useRef(0);
+  const pendingRef = useRef<{ timer: number; lat: number; lon: number; shift: boolean } | null>(null);
+
+  const rememberRing = (next: [number, number][]) => {
+    vertsRef.current = next;
+    setVerts(next);
+  };
+
+  const clearPending = () => {
+    if (!pendingRef.current) return;
+    window.clearTimeout(pendingRef.current.timer);
+    pendingRef.current = null;
+  };
+
+  const idsInside = (hit: (lat: number, lon: number) => boolean) => (
+    hitPoints(map, stationsRef.current, openStackRef.current)
+      .filter((p) => hit(p.lat, p.lon))
+      .map((p) => p.id)
+  );
+
+  const selectRing = (ring: [number, number][], additive: boolean) => {
+    if (ring.length < 3) return false;
+    finishedRef.current = Date.now();
+    clearPending();
+    rememberRing([]);
+    setCursor(null);
+    onSelectRef.current(idsInside((lat, lon) => ringContains(lat, lon, ring)), additive);
+    return true;
+  };
+
+  useEffect(() => {
+    if (tool === 'polygon') return;
+    clearPending();
+    rememberRing([]);
+    setCursor(null);
+  }, [tool]);
+
+  useEffect(() => {
+    const el = map.getContainer();
+    if (!tool) {
+      el.classList.remove('map-selecting');
+      return;
+    }
+    el.classList.add('map-selecting');
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Escape') {
+        dragRef.current = null;
+        setBox(null);
+        clearPending();
+        rememberRing([]);
+        setCursor(null);
+        onExitRef.current();
+        return;
+      }
+      if (toolRef.current !== 'polygon') return;
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        e.preventDefault();
+        clearPending();
+        rememberRing(vertsRef.current.slice(0, -1));
+      } else if (e.key === 'Enter') {
+        const pending = pendingRef.current;
+        clearPending();
+        const ring = pending
+          ? [...vertsRef.current, [pending.lat, pending.lon] as [number, number]]
+          : vertsRef.current;
+        selectRing(ring, e.shiftKey || !!pending?.shift);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      el.classList.remove('map-selecting');
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tool, map]);
+
+  useEffect(() => {
+    if (tool !== 'polygon') return;
+    map.doubleClickZoom.disable();
+    return () => {
+      map.doubleClickZoom.enable();
+      clearPending();
+    };
+  }, [tool, map]);
+
+  useEffect(() => {
+    if (tool !== 'box') {
+      dragRef.current = null;
+      setBox(null);
+      spacePan.current = false;
+      map.dragging.enable();
+      return;
+    }
+    map.dragging.disable();
+    const el = map.getContainer();
+
+    const down = (e: MouseEvent) => {
+      if (e.button !== 0 || spacePan.current) return;
+      const target = e.target as Element | null;
+      if (target?.closest?.('.leaflet-control, .leaflet-interactive')) return;
+      e.preventDefault();
+      dragRef.current = { start: map.mouseEventToLatLng(e), additive: e.shiftKey };
+      setBox(L.latLngBounds(dragRef.current.start, dragRef.current.start));
+    };
+    const move = (e: MouseEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      setBox(L.latLngBounds(drag.start, map.mouseEventToLatLng(e)));
+    };
+    const up = (e: MouseEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      dragRef.current = null;
+      const end = map.mouseEventToLatLng(e);
+      setBox(null);
+      const a = map.latLngToContainerPoint(drag.start);
+      const b = map.latLngToContainerPoint(end);
+      if (a.distanceTo(b) < 8) return;
+      const bounds = L.latLngBounds(drag.start, end);
+      onSelectRef.current(
+        idsInside((lat, lon) => bounds.contains([lat, lon])),
+        drag.additive || e.shiftKey,
+      );
+    };
+    const keyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key !== ' ' || e.repeat) return;
+      e.preventDefault();
+      spacePan.current = true;
+      dragRef.current = null;
+      setBox(null);
+      map.dragging.enable();
+    };
+    const keyUp = (e: KeyboardEvent) => {
+      if (e.key !== ' ') return;
+      spacePan.current = false;
+      if (toolRef.current === 'box') map.dragging.disable();
+    };
+
+    el.addEventListener('mousedown', down);
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+    window.addEventListener('keydown', keyDown);
+    window.addEventListener('keyup', keyUp);
+    return () => {
+      map.dragging.enable();
+      el.removeEventListener('mousedown', down);
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      window.removeEventListener('keydown', keyDown);
+      window.removeEventListener('keyup', keyUp);
+    };
+  }, [tool, map]);
+
+  const polygonEvents = useRef({
+    click(e: L.LeafletMouseEvent) {
+      if (toolRef.current !== 'polygon') return;
+      const lat = e.latlng.lat;
+      const lon = e.latlng.lng;
+      const shift = !!e.originalEvent.shiftKey;
+      const pending = pendingRef.current;
+      if (pending) {
+        clearPending();
+        const ring: [number, number][] = [...vertsRef.current, [pending.lat, pending.lon]];
+        if (!selectRing(ring, shift || pending.shift)) rememberRing(ring);
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        pendingRef.current = null;
+        const cur = vertsRef.current;
+        if (cur.length >= 3) {
+          const start = map.latLngToContainerPoint(cur[0]);
+          const here = map.latLngToContainerPoint([lat, lon]);
+          if (start.distanceTo(here) <= 12) {
+            selectRing(cur, shift);
+            return;
+          }
+        }
+        rememberRing([...cur, [lat, lon]]);
+      }, 230);
+      pendingRef.current = { timer, lat, lon, shift };
+    },
+    dblclick(e: L.LeafletMouseEvent) {
+      if (toolRef.current !== 'polygon') return;
+      L.DomEvent.stop(e.originalEvent);
+      if (Date.now() - finishedRef.current < 50) return;
+      const shift = !!e.originalEvent.shiftKey || !!pendingRef.current?.shift;
+      clearPending();
+      selectRing(vertsRef.current, shift);
+    },
+    mousemove(e: L.LeafletMouseEvent) {
+      if (toolRef.current !== 'polygon' || vertsRef.current.length === 0) return;
+      setCursor([e.latlng.lat, e.latlng.lng]);
+    },
+  });
+  useMapEvents(polygonEvents.current);
+
+  const outline = cursor && verts.length ? [...verts, cursor] : verts;
+
+  return (
+    <>
+      {box && <Rectangle bounds={box} pathOptions={SELECT_STYLE} />}
+      {tool === 'polygon' && verts.length >= 3 && (
+        <Polygon positions={verts} pathOptions={SELECT_STYLE} />
+      )}
+      {tool === 'polygon' && outline.length > 1 && (
+        <Polyline
+          positions={outline}
+          pathOptions={{ color: SELECTED_COLOR, weight: 2, dashArray: '4 4', interactive: false }}
+        />
+      )}
+      {tool === 'polygon' && verts.length > 0 && (
+        <CircleMarker
+          center={verts[0]}
+          radius={5}
+          interactive={false}
+          pathOptions={{ color: SELECTED_COLOR, fillColor: '#ffffff', fillOpacity: 1, weight: 2 }}
+        />
+      )}
+    </>
+  );
 }
 
 function stopMarkerClick(e: any) {
@@ -276,17 +587,7 @@ function SpiderGroup({
   const n = group.members.length;
   const [arms, setArms] = useState<[number, number][]>([]);
 
-  const layout = () => {
-    const origin = map.latLngToLayerPoint([group.lat, group.lon]);
-    const R = Math.max(32, 20 + n * 5);
-    const next: [number, number][] = [];
-    for (let i = 0; i < n; i++) {
-      const a = (2 * Math.PI * i) / n - Math.PI / 2;
-      const ll = map.layerPointToLatLng(L.point(origin.x + R * Math.cos(a), origin.y + R * Math.sin(a)));
-      next.push([ll.lat, ll.lng]);
-    }
-    setArms(next);
-  };
+  const layout = () => setArms(spiderDestinations(map, group.lat, group.lon, n));
 
   useEffect(layout, [group.lat, group.lon, n, map]);
   useMapEvents({ zoomend: layout, moveend: layout });
@@ -341,8 +642,10 @@ export default function MapView({
   focus,
   active = true,
   onStationSelect,
+  onAreaSelect,
 }: MapProps) {
   const [openStack, setOpenStack] = useState<string | null>(null);
+  const [selectTool, setSelectTool] = useState<SelectTool>(null);
   const [routedPath, setRoutedPath] = useState<[number, number][] | null>(null);
   const groups = useMemo(() => groupStations(stations), [stations]);
 
@@ -393,38 +696,75 @@ export default function MapView({
   return (
     <div className="map-wrap">
       <div className="map-toolbar">
-        <label className="check">
-          <input type="checkbox" checked={drawTransect} onChange={(e) => onDrawTransect(e.target.checked)} />
-          Draw transect
-        </label>
-        <label className="check">
-          <input type="checkbox" checked={showStations} onChange={(e) => onShowStations(e.target.checked)} />
-          Stations
-        </label>
-        <label className="check">
-          <input type="checkbox" checked={showUnassigned} onChange={(e) => onShowUnassigned(e.target.checked)} />
-          Unassigned
-        </label>
-        <label className="check">
-          <input type="checkbox" checked={showTimeline} onChange={(e) => onShowTimeline(e.target.checked)} />
-          Sampling timeline
-        </label>
-        <label
-          className="check"
-          title={
-            bathySkipped.length
-              ? bathySkipped.map((item) => item.reason).join(' · ')
-              : `GeoTIFFs up to ${maxBathyMb} MB`
-          }
-        >
-          <input type="checkbox" checked={showBathyCoverage} onChange={(e) => onShowBathyCoverage(e.target.checked)} />
-          Bathymetry coverage
-        </label>
-        {bathySkipped.length > 0 && (
-          <span className="muted" title={bathySkipped.map((item) => item.reason).join('\n')}>
-            skipped {bathySkipped.length} raster{bathySkipped.length === 1 ? '' : 's'} over {maxBathyMb} MB
-          </span>
-        )}
+        <div className="map-toggles">
+          <label className="check">
+            <input type="checkbox" checked={drawTransect} onChange={(e) => onDrawTransect(e.target.checked)} />
+            Draw transect
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={showStations} onChange={(e) => onShowStations(e.target.checked)} />
+            Stations
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={showUnassigned} onChange={(e) => onShowUnassigned(e.target.checked)} />
+            Unassigned
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={showTimeline} onChange={(e) => onShowTimeline(e.target.checked)} />
+            Sampling timeline
+          </label>
+          <label
+            className="check"
+            title={
+              bathySkipped.length
+                ? bathySkipped.map((item) => item.reason).join(' · ')
+                : `GeoTIFFs up to ${maxBathyMb} MB`
+            }
+          >
+            <input type="checkbox" checked={showBathyCoverage} onChange={(e) => onShowBathyCoverage(e.target.checked)} />
+            Bathymetry coverage
+          </label>
+          {bathySkipped.length > 0 && (
+            <span className="muted" title={bathySkipped.map((item) => item.reason).join('\n')}>
+              skipped {bathySkipped.length} raster{bathySkipped.length === 1 ? '' : 's'} over {maxBathyMb} MB
+            </span>
+          )}
+        </div>
+        <div className="map-select">
+          <button
+            type="button"
+            className={selectTool === null ? 'on' : ''}
+            aria-pressed={selectTool === null}
+            aria-label="Pointer"
+            onClick={() => setSelectTool(null)}
+          >
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+              <path d="M2.2 1.4 L2.2 13.4 L5.5 10.4 L8 14.6 L9.6 13.8 L7.1 9.6 L11.3 9.4 Z" fill="currentColor" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={selectTool === 'box' ? 'on' : ''}
+            aria-pressed={selectTool === 'box'}
+            aria-label="Box select"
+            onClick={() => setSelectTool((prev) => (prev === 'box' ? null : 'box'))}
+          >
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+              <rect x="2.25" y="3.25" width="11.5" height="9.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeDasharray="2.2 1.5" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={selectTool === 'polygon' ? 'on' : ''}
+            aria-pressed={selectTool === 'polygon'}
+            aria-label="Polygon select"
+            onClick={() => setSelectTool((prev) => (prev === 'polygon' ? null : 'polygon'))}
+          >
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+              <polygon points="3.2,12.6 5.2,3.4 12.4,2.6 14.2,8.2 8.6,13.4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+            </svg>
+          </button>
+        </div>
       </div>
       <MapContainer center={center} zoom={4} boxZoom={false} style={{ height: '100%', width: '100%' }}>
         <TileLayer
@@ -433,7 +773,14 @@ export default function MapView({
         />
         <MapFocus focus={focus} />
         <MapResize active={active} />
-        <MapClickClose onClose={() => setOpenStack(null)} />
+        <MapClickClose onClose={() => setOpenStack(null)} suspended={selectTool !== null} />
+        <AreaSelect
+          tool={selectTool}
+          stations={stations}
+          openStack={openStack}
+          onSelect={onAreaSelect}
+          onExit={() => setSelectTool(null)}
+        />
 
         {showBathyCoverage && bathyCoverages.map((item) => (
           <Rectangle

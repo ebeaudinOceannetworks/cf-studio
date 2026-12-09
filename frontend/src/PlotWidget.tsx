@@ -1273,9 +1273,6 @@ export default function PlotWidget({
             </select>
           </label>
           <label>Attribution size<input className="input" value={attrFontSize} onChange={(e) => setAttrFontSize(e.target.value)} /></label>
-          <div className="studio-actions">
-            <span className="muted">Save is this figure, at {dpi} DPI.</span>
-          </div>
         </div>
       )}
     </div>

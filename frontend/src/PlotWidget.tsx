@@ -179,6 +179,7 @@ function controlsFor(kind: string, colorBy: string) {
     std: kind === 'profile',
     marker: kind === 'ts',
     line: ['overview', 'profile', 'seasonal'].includes(kind),
+    newest: kind === 'overview',
   };
 }
 
@@ -206,6 +207,10 @@ export default function PlotWidget({
     selectedStations[selectedStations.length - 1] || ''
   );
   const [showAttribution, setShowAttribution] = useState<boolean>(false);
+  const [highlightOpen, setHighlightOpen] = useState(false);
+  const [highlightScope, setHighlightScope] = useState('');
+  const [highlightedIds, setHighlightedIds] = useState<string[]>([]);
+  const highlightRef = useRef<HTMLDivElement | null>(null);
   const [studioOpen, setStudioOpen] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [colorBy, setColorBy] = useState<string>('Season');
@@ -237,6 +242,29 @@ export default function PlotWidget({
   const [fontSize, setFontSize] = useState('11');
 
   const [plotData, setPlotData] = useState<any>(null);
+
+  const overviewCasts = useMemo(() => {
+    if (plotData?.plot_type !== 'overview') return [];
+    const rows = (plotData.traces || []).map((t: any) => ({
+      id: String(t.cast || ''),
+      date: t.date && t.date !== 'Unknown' ? String(t.date) : '',
+    })).filter((row: { id: string }) => row.id);
+    rows.sort((a: { date: string; id: string }, b: { date: string; id: string }) => {
+      if (a.date !== b.date) {
+        if (!a.date) return 1;
+        if (!b.date) return -1;
+        return a.date < b.date ? -1 : 1;
+      }
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+    return rows as { id: string; date: string }[];
+  }, [plotData]);
+  const highlightKey = overviewCasts.map((row) => row.id).join('\n');
+  if (highlightKey !== highlightScope) {
+    setHighlightScope(highlightKey);
+    setHighlightedIds([]);
+  }
+  const highlightedSet = useMemo(() => new Set(highlightedIds), [highlightedIds]);
   const [plotRev, setPlotRev] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -262,6 +290,21 @@ export default function PlotWidget({
   }, [availableDates, effectiveDate]);
 
   useEffect(() => { setSelectedDate(globalDate); }, [globalDate]);
+  useEffect(() => {
+    if (!highlightOpen) return;
+    const onPointer = (event: MouseEvent) => {
+      if (!highlightRef.current?.contains(event.target as Node)) setHighlightOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setHighlightOpen(false);
+    };
+    document.addEventListener('mousedown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [highlightOpen]);
   useEffect(() => {
     if (lastSelected) setTsStation(lastSelected);
   }, [lastSelected]);
@@ -594,18 +637,19 @@ export default function PlotWidget({
         const castId = String(t.cast || '');
         const date = t.date && t.date !== 'Unknown' ? String(t.date) : '';
         const points = (t.x || []).length;
+        const emphasized = highlightedSet.has(castId);
         return {
           x: t.x,
           y: t.y,
           mode: 'lines',
-          name: t.latest ? `Newest (${t.date})` : t.date,
-          showlegend: !!t.latest,
+          name: date ? `${date} ${castId}` : castId,
+          showlegend: false,
           customdata: Array.from({ length: points }, () => [castId, date]),
           hovertemplate: date
             ? '%{customdata[0]}<br>%{customdata[1]}<extra></extra>'
             : '%{customdata[0]}<extra></extra>',
-          line: { color, width: t.latest ? lineW : 1 },
-          opacity: t.latest ? 1 : 0.35,
+          line: { color, width: emphasized ? lineW : 1 },
+          opacity: emphasized ? 1 : 0.35,
         };
       });
     }
@@ -1166,6 +1210,55 @@ export default function PlotWidget({
                 <option key={d.date} value={d.date}>{d.label}</option>
               ))}
             </select>
+          )}
+          {show.newest && (
+            <div className="highlight-menu" ref={highlightRef}>
+              <button
+                type="button"
+                className="select highlight-trigger"
+                aria-expanded={highlightOpen}
+                aria-haspopup="true"
+                onClick={() => setHighlightOpen((open) => !open)}
+              >
+                Highlight ({highlightedIds.length})
+              </button>
+              {highlightOpen && (
+                <div className="highlight-panel">
+                  <div className="highlight-actions">
+                    <button
+                      type="button"
+                      onClick={() => setHighlightedIds(overviewCasts.map((row) => row.id))}
+                    >
+                      Select all
+                    </button>
+                    <button type="button" onClick={() => setHighlightedIds([])}>
+                      Deselect all
+                    </button>
+                  </div>
+                  <ul className="highlight-list">
+                    {overviewCasts.map((row) => (
+                      <li key={row.id}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={highlightedSet.has(row.id)}
+                            onChange={() => {
+                              setHighlightedIds((prev) => (
+                                prev.includes(row.id)
+                                  ? prev.filter((id) => id !== row.id)
+                                  : [...prev, row.id]
+                              ));
+                            }}
+                          />
+                          <span className="cast-date">{row.date}</span>
+                          <span className="cast-id">{row.id}</span>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
           )}
           <label className="check">
             <input type="checkbox" checked={showAttribution} onChange={(e) => setShowAttribution(e.target.checked)} />

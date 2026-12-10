@@ -328,6 +328,55 @@ html, body, #root {
   padding: 4px 8px;
   font-size: 0.82em;
 }
+.highlight-menu { position: relative; z-index: 6; }
+.highlight-trigger {
+  width: auto;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+}
+.highlight-panel {
+  position: absolute;
+  z-index: 6;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 240px;
+  max-height: 280px;
+  overflow: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 1px 4px rgba(20, 48, 40, 0.12);
+}
+.highlight-actions {
+  display: flex;
+  gap: 14px;
+  position: sticky;
+  top: 0;
+  padding: 8px 10px 6px;
+  background: var(--bg-panel);
+}
+.highlight-actions button {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.highlight-list { list-style: none; margin: 0; padding: 0 0 6px; }
+.highlight-list label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 10px;
+  color: var(--text);
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.highlight-list .cast-date { font-variant-numeric: tabular-nums; }
+.highlight-list .cast-id { color: var(--muted); }
 
 .check {
   font-size: 0.78em;
